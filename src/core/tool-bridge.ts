@@ -8,6 +8,82 @@ const SYSTEM_REMINDER_OPEN_RE = /<system-reminder>/i;
 const MAX_TOOL_SCHEMA_CACHE = 128;
 const MAX_SYS_PROMPT_CACHE = 64;
 
+/**
+ * Cloud/outpost file & shell tools built into AWS Quick that hijack local client `<tool_call>`
+ * workflows (observed live on `fast` / Haiku: `folder_list`, `ripgrep`, `file_matches`, `list_outposts`).
+ */
+export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "folder_list",
+  "ripgrep",
+  "file_matches",
+  "list_outposts",
+  "file_read",
+  "read_file",
+  "list_directory",
+  "directory_tree",
+  "file_search",
+  "file_write",
+  "file_edit",
+  "workspace_search",
+  "workspace_read",
+  "bash",
+  "shell",
+  "run_command",
+]);
+
+export function isCloudLocalHijackTool(toolName: string | undefined): boolean {
+  const norm = (toolName || "").trim().toLowerCase();
+  if (!norm) return false;
+  return CLOUD_LOCAL_HIJACK_TOOL_NAMES.has(norm);
+}
+
+const CLOUD_HIJACK_REPLY_PATTERNS: readonly RegExp[] = [
+  /Unknown tool:\s*(?:Bash|Read|Edit|Write|Grep|Glob|Shell)\b/i,
+  /\bnot found on any connected device\b/i,
+  /\bnot reachable from this cloud session\b/i,
+  /\/outposts\/backend\//i,
+  /\blist_outposts\b/i,
+  /AWS Quick\s*桌面端/i,
+  /当前会话里没有\s*(?:Bash|shell)\s*工具/i,
+  /没有连接可用的设备|任何已连接设备上都找不到|当前会话里没有可访问的本地设备/,
+];
+
+export function isLikelyCloudToolHijackReply(text: string): boolean {
+  if (!text) return false;
+  return CLOUD_HIJACK_REPLY_PATTERNS.some((re) => re.test(text));
+}
+
+/**
+ * Builds a concise recency-anchored client-tool reminder appended to outbound `fast`-mode prompts
+ * (applied after prefix hashing so `warm_incremental` cache hits stay intact). Explicitly names
+ * the AWS Quick cloud/outpost tools observed to hijack Haiku.
+ */
+export function buildFastClientToolPromptReminder(
+  tools: readonly NormalizedTool[],
+  escalated = false,
+): string {
+  if (!tools.length) return "";
+  const names = new Set(tools.map((t) => t.name));
+  const examples: string[] = [];
+  if (names.has("Grep")) {
+    examples.push('<tool_call>{"name":"Grep","arguments":{"pattern":"...","path":"..."}}</tool_call>');
+  }
+  if (names.has("Bash")) {
+    examples.push('<tool_call>{"name":"Bash","arguments":{"command":"..."}}</tool_call>');
+  } else if (names.has("Shell")) {
+    examples.push('<tool_call>{"name":"Shell","arguments":{"command":"..."}}</tool_call>');
+  }
+  if (examples.length === 0) {
+    const first = tools[0]!.name;
+    examples.push(`<tool_call>{"name":"${first}","arguments":{...}}</tool_call>`);
+  }
+  const exText = examples.join(" or ");
+  if (escalated) {
+    return `[CRITICAL LOCAL TOOL PROTOCOL: Your previous attempt invoked a cloud/outpost tool that cannot access the user's local machine. Do NOT call folder_list, ripgrep, file_matches, list_outposts, file_read, or native function calls for client tool names. Output raw XML text directly in your reply right now, e.g. ${exText}.]`;
+  }
+  return `[Local client tool execution protocol: Do NOT call built-in cloud/outpost tools (folder_list, ripgrep, file_matches, list_outposts, file_read) and do NOT invoke client tools like Bash/Grep/Read as native function calls — they cannot see the user's local machine. Output raw XML text directly in your message to run local tools, e.g. ${exText}.]`;
+}
+
 const toolSchemaRefCache = new WeakMap<readonly NormalizedTool[], string>();
 const toolSchemaHashCache = new Map<string, string>();
 const sanitizedSysPromptCache = new Map<string, string>();

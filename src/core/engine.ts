@@ -52,6 +52,7 @@ import {
 } from "./media-utils.js";
 import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
+  buildFastClientToolPromptReminder,
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
   sanitizeClientSystemPromptForQuick,
@@ -977,6 +978,7 @@ export class QuickExecutionEngine {
         let hasEmittedClientText = false;
         let hasEmittedThinking = false;
         let retriedContentFilterRephrase = false;
+        let retriedCloudHijack = false;
         let lastExecMode: ExecutionModeTag | undefined;
         let capturedFilterCtx: ContentFilterCaptureContext | undefined;
         const closeCapturedFilterWs = () => {
@@ -1217,6 +1219,71 @@ export class QuickExecutionEngine {
             closeCapturedFilterWs();
           }
 
+          // Auto-recover from `fast` (Haiku) cloud-tool hijack before any client text/tool_call was emitted.
+          if (
+            gwErr.code === "cloud_tool_hijack" &&
+            !retriedCloudHijack &&
+            !hasEmittedClientText &&
+            !turn.signal?.aborted
+          ) {
+            retriedCloudHijack = true;
+            const fallbackBalanced =
+              process.env.FAST_HIJACK_FALLBACK_BALANCED?.trim().toLowerCase() === "true";
+            console.warn(
+              JSON.stringify({
+                event: "fast_cloud_hijack_retry",
+                slotId: lease.slotId,
+                reason: gwErr.message.slice(0, 160),
+                fallbackBalanced,
+              }),
+            );
+            try {
+              if (!turn.stream && hasEmittedThinking) {
+                yield { type: "reset" };
+                yieldedOutput = false;
+                hasEmittedThinking = false;
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  forceColdReplay: true,
+                  isHijackRetry: true,
+                  ...(fallbackBalanced ? { overrideAgentMode: "balanced" as const } : {}),
+                },
+              )) {
+                if (
+                  ev.type === "text" ||
+                  ev.type === "tool_calls" ||
+                  ev.type === "tool_call_start" ||
+                  ev.type === "tool_call_delta" ||
+                  ev.type === "tool_call_end"
+                ) {
+                  yieldedOutput = true;
+                  hasEmittedClientText = true;
+                } else if (ev.type === "thinking") {
+                  yieldedOutput = true;
+                  hasEmittedThinking = true;
+                }
+                yield ev;
+              }
+              lease.markSuccess();
+              if (!isInternalCall) {
+                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              }
+              return;
+            } catch (hijackRetryErr) {
+              err = hijackRetryErr;
+              gwErr = mapSdkError(hijackRetryErr);
+            }
+          }
+
           const preClass = classifyUpstreamError(gwErr);
           // Fail-safe: warm_incremental failure before output falls back once to cold replay on the same account.
           // Never double-hang on 504 timeouts (already waited full timeout budget).
@@ -1227,6 +1294,7 @@ export class QuickExecutionEngine {
             gwErr.status !== 504 &&
             gwErr.code !== "content_filter" &&
             gwErr.code !== "content_filtered" &&
+            gwErr.code !== "cloud_tool_hijack" &&
             !preClass.isQuotaErr &&
             !preClass.isConnLimitErr &&
             !preClass.isRateLimitErr &&
@@ -1491,6 +1559,8 @@ export class QuickExecutionEngine {
       overridePromptText?: string;
       forceColdReplay?: boolean;
       isRephraseRetry?: boolean;
+      isHijackRetry?: boolean;
+      overrideAgentMode?: "balanced";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -1506,7 +1576,10 @@ export class QuickExecutionEngine {
     const normalizedChatAgentId = chatAgentId ? normalizeChatAgentShortId(chatAgentId) || undefined : undefined;
     const warmGeneration =
       turnOpts?.expectedWarmGeneration ?? this.warmPool.getSlotGeneration(lease.slotId);
-    const { selection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody);
+    const { selection: resolvedSelection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody);
+    const selection = turnOpts?.overrideAgentMode
+      ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode, thinkingEffort: "off" as const }
+      : resolvedSelection;
 
     const hasCustomAgent = Boolean(normalizedChatAgentId);
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
@@ -2018,6 +2091,13 @@ export class QuickExecutionEngine {
       throw new GatewayError("Request aborted by client.", 499, "client_aborted");
     }
 
+    const fastPromptReminder =
+      selection.agentMode === "fast" && hasActiveClientTools && !isInternalHelperCall
+        ? buildFastClientToolPromptReminder(turn.tools, Boolean(turnOpts?.isHijackRetry))
+        : "";
+    const withFastToolReminder = (basePrompt: string): string =>
+      fastPromptReminder && basePrompt ? `${basePrompt}\n\n${fastPromptReminder}` : basePrompt;
+
     let chunks: string[];
     let effectiveCustomPrompt: string | null;
     let rawPromptForRephrase: string;
@@ -2029,7 +2109,7 @@ export class QuickExecutionEngine {
         threadId,
         isWarmIncremental,
         overridePromptText: turnOpts?.overridePromptText,
-        prompt,
+        prompt: withFastToolReminder(prompt),
         customPrompt,
         attachments,
         isOAuthAccount,
@@ -2080,7 +2160,7 @@ export class QuickExecutionEngine {
           threadId,
           isWarmIncremental: false,
           overridePromptText: turnOpts?.overridePromptText,
-          prompt: coldBuilt.promptText,
+          prompt: withFastToolReminder(coldBuilt.promptText),
           customPrompt,
           attachments: coldBuilt.attachments,
           isOAuthAccount,
@@ -2133,7 +2213,7 @@ export class QuickExecutionEngine {
             threadId,
             isWarmIncremental: false,
             overridePromptText: turnOpts?.overridePromptText,
-            prompt: coldBuilt.promptText,
+            prompt: withFastToolReminder(coldBuilt.promptText),
             customPrompt,
             attachments: coldBuilt.attachments,
             isOAuthAccount,
@@ -2364,6 +2444,13 @@ export class QuickExecutionEngine {
       hasThreadAttachments,
       isInternalHelperCall,
       isRephraseRetry: turnOpts?.isRephraseRetry,
+      guardFastCloudToolHijack:
+        selection.agentMode === "fast" &&
+        hasActiveClientTools &&
+        attachments.length === 0 &&
+        !hasThreadAttachments &&
+        !isInternalHelperCall &&
+        !turnOpts?.isHijackRetry,
       threadId,
       effectiveRootThreadId,
       chunks,

@@ -13,13 +13,17 @@ import {
 import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.js";
 import { extendHashWithAssistantTurn } from "../utils/hash.js";
 import { appendWsRecvBuf, type QuickAttachment } from "./media-utils.js";
-import type { StreamingToolCallFilter } from "./tool-bridge.js";
+import {
+  isCloudLocalHijackTool,
+  isLikelyCloudToolHijackReply,
+  type StreamingToolCallEvent,
+  type StreamingToolCallFilter,
+} from "./tool-bridge.js";
 import {
   buildOutboundChatFrame,
   resolveEffectiveThinkingEffort,
   type OutboundEditBranch,
 } from "./turn-frame-builder.js";
-import type { StreamingToolCallEvent } from "./tool-bridge.js";
 import { TurnProtocolTracker } from "./turn-protocol-state.js";
 import {
   GatewayError,
@@ -91,6 +95,8 @@ export interface RunTurnStreamParams {
   hasThreadAttachments?: boolean;
   isInternalHelperCall: boolean;
   isRephraseRetry?: boolean;
+  /** Enables early-stop detection when `fast` mode invokes cloud file/outpost tools instead of client `<tool_call>`. */
+  guardFastCloudToolHijack?: boolean;
   threadId: string;
   effectiveRootThreadId: string;
   chunks: string[];
@@ -152,6 +158,7 @@ export async function* runTurnStream(
     hasThreadAttachments,
     isInternalHelperCall,
     isRephraseRetry,
+    guardFastCloudToolHijack,
     threadId,
     chunks,
     effectiveCustomPrompt,
@@ -293,6 +300,95 @@ export async function* runTurnStream(
     } catch { }
   };
 
+  const sendStopGenerationAndGracefulCleanup = (nonPrimaryGraceMs: number, isPrimaryShared: boolean) => {
+    const assistantMsgId = proto.getAssistantMessageId();
+    deferredGraceClose = true;
+    ws.off("message", onWsMessage);
+    ws.off("error", onWsError);
+    ws.off("close", onWsClose);
+    const frameBytes = encodeFrame({
+      type: "stop_generation",
+      payload: {
+        ...(assistantMsgId ? { message_id: assistantMsgId } : {}),
+        thread_id: activeKernelThreadId || threadId,
+      },
+    });
+    if (isPrimaryShared) {
+      try {
+        ws.send(frameBytes);
+      } catch { }
+      // Keep the draining Primary Shared WS counted in `activeWsBySlot` until drain settles
+      // so concurrent headroom checks never dial a 6th physical WebSocket during the 2.5s window.
+      deferActiveWsEndToDrain = true;
+      // Graceful abort drain for Primary Shared WS: wait up to 2.5s for upstream to confirm
+      // `turn_aborted` / `message_complete` / `stream_ended` so we can return the shared WS
+      // to idle instead of closing it and wiping up to 15 unrelated warm sessions on this slot.
+      let drainSettled = false;
+      let drainBuf = Buffer.alloc(0);
+      const drainAssembler = new ChunkedFrameAssembler();
+      const finishDrain = (reclaim: boolean) => {
+        if (drainSettled) return;
+        drainSettled = true;
+        clearTimeout(drainTimer);
+        ws.off("message", onDrainMsg);
+        ws.off("error", onDrainDead);
+        ws.off("close", onDrainDead);
+        drainAssembler.clear();
+        warmPool.trackActiveWsEnd(slotId);
+        if (reclaim && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
+          return;
+        }
+        safeCloseWs();
+      };
+      const onDrainDead = () => finishDrain(false);
+      const onDrainMsg = (data: Buffer) => {
+        if (drainSettled) return;
+        try {
+          drainBuf = appendWsRecvBuf(drainBuf, data);
+          const { messages, consumed } = drainEventStream(drainBuf, 0);
+          if (consumed > 0) drainBuf = consumed >= drainBuf.length ? EMPTY_RECV_BUF : drainBuf.subarray(consumed);
+          for (const esMsg of messages) {
+            const decoded = decodeFrame(esMsg);
+            if (!decoded || decoded.type === "error") continue;
+            const ev = drainAssembler.push(decoded.data);
+            if (!ev) continue;
+            const et = String(ev.type || "");
+            const evTid = typeof ev.thread_id === "string" ? ev.thread_id.trim() : "";
+            if (
+              evTid &&
+              evTid !== threadId &&
+              evTid !== activeKernelThreadId &&
+              evTid !== effectiveRootThreadId
+            ) {
+              continue;
+            }
+            if (et === "turn_aborted" || et === "message_complete" || et === "stream_ended") {
+              finishDrain(true);
+              return;
+            }
+          }
+        } catch {
+          finishDrain(false);
+        }
+      };
+      ws.on("message", onDrainMsg);
+      ws.once("error", onDrainDead);
+      ws.once("close", onDrainDead);
+      const drainTimer = setTimeout(() => finishDrain(false), 2_500);
+      drainTimer.unref?.();
+    } else {
+      ws.on("error", () => { });
+      try {
+        ws.send(frameBytes, () => {
+          const graceClose = setTimeout(() => safeCloseWs(), nonPrimaryGraceMs);
+          graceClose.unref?.();
+        });
+      } catch {
+        safeCloseWs();
+      }
+    }
+  };
+
   const onAbort = () => {
     if (!ended) {
       ended = true;
@@ -311,90 +407,7 @@ export async function* runTurnStream(
           safeCloseWs();
         }
       } else if (ws.readyState === WebSocket.OPEN && (assistantMsgId || (initialChunkSent && isPrimaryShared))) {
-        try {
-          ws.send(
-            encodeFrame({
-              type: "stop_generation",
-              payload: {
-                ...(assistantMsgId ? { message_id: assistantMsgId } : {}),
-                thread_id: activeKernelThreadId || threadId,
-              },
-            }),
-          );
-        } catch { }
-        deferredGraceClose = true;
-        ws.off("message", onWsMessage);
-        ws.off("error", onWsError);
-        ws.off("close", onWsClose);
-        if (isPrimaryShared) {
-          // Keep the draining Primary Shared WS counted in `activeWsBySlot` until drain settles
-          // so concurrent headroom checks never dial a 6th physical WebSocket during the 2.5s window.
-          deferActiveWsEndToDrain = true;
-          // Graceful abort drain for Primary Shared WS: wait up to 2.5s for upstream to confirm
-          // `turn_aborted` / `message_complete` / `stream_ended` so we can return the shared WS
-          // to idle instead of closing it and wiping up to 15 unrelated warm sessions on this slot.
-          let drainSettled = false;
-          let drainBuf = Buffer.alloc(0);
-          const drainAssembler = new ChunkedFrameAssembler();
-          const finishDrain = (reclaim: boolean) => {
-            if (drainSettled) return;
-            drainSettled = true;
-            clearTimeout(drainTimer);
-            ws.off("message", onDrainMsg);
-            ws.off("error", onDrainDead);
-            ws.off("close", onDrainDead);
-            drainAssembler.clear();
-            warmPool.trackActiveWsEnd(slotId);
-            if (reclaim && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
-              return;
-            }
-            safeCloseWs();
-          };
-          const onDrainDead = () => finishDrain(false);
-          const onDrainMsg = (data: Buffer) => {
-            if (drainSettled) return;
-            try {
-              drainBuf = appendWsRecvBuf(drainBuf, data);
-              const { messages, consumed } = drainEventStream(drainBuf, 0);
-              if (consumed > 0) drainBuf = consumed >= drainBuf.length ? EMPTY_RECV_BUF : drainBuf.subarray(consumed);
-              for (const esMsg of messages) {
-                const decoded = decodeFrame(esMsg);
-                if (!decoded || decoded.type === "error") continue;
-                const ev = drainAssembler.push(decoded.data);
-                if (!ev) continue;
-                const et = String(ev.type || "");
-                const evTid = typeof ev.thread_id === "string" ? ev.thread_id.trim() : "";
-                if (
-                  evTid &&
-                  evTid !== threadId &&
-                  evTid !== activeKernelThreadId &&
-                  evTid !== effectiveRootThreadId
-                ) {
-                  continue;
-                }
-                if (et === "turn_aborted" || et === "message_complete" || et === "stream_ended") {
-                  finishDrain(true);
-                  return;
-                }
-              }
-            } catch {
-              finishDrain(false);
-            }
-          };
-          ws.on("message", onDrainMsg);
-          ws.once("error", onDrainDead);
-          ws.once("close", onDrainDead);
-          const drainTimer = setTimeout(() => finishDrain(false), 2_500);
-          drainTimer.unref?.();
-        } else {
-          ws.on("error", () => { });
-          const graceClose = setTimeout(() => {
-            try {
-              ws.close();
-            } catch { }
-          }, 350);
-          graceClose.unref?.();
-        }
+        sendStopGenerationAndGracefulCleanup(350, isPrimaryShared);
       } else {
         safeCloseWs();
       }
@@ -467,6 +480,40 @@ export async function* runTurnStream(
     push({ type: "usage", metrics });
   };
 
+  let hijackGuardActive = Boolean(guardFastCloudToolHijack);
+  let hijackGuardBuf = "";
+  const HIJACK_GUARD_MAX_BUFFER_CHARS = 600;
+
+  const flushHijackGuardBuffer = (): void => {
+    if (!hijackGuardActive && !hijackGuardBuf) return;
+    hijackGuardActive = false;
+    if (!hijackGuardBuf) return;
+    const flushed = hijackGuardBuf;
+    hijackGuardBuf = "";
+    flushPendingRoutedThinking();
+    hasEmittedText = true;
+    assistantOutputText += flushed;
+    push({ type: "text", text: flushed });
+  };
+
+  const abortForCloudToolHijack = (reason: string): void => {
+    clearAllStreamTimers();
+    ended = true;
+    hijackGuardActive = false;
+    hijackGuardBuf = "";
+    usageLimitPrefixBuf = "";
+    pendingRoutedThinking = null;
+    if (ws.readyState === WebSocket.OPEN) {
+      sendStopGenerationAndGracefulCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
+    } else {
+      safeCloseWs();
+    }
+    push({
+      type: "__error",
+      error: new GatewayError(reason, 409, "cloud_tool_hijack"),
+    });
+  };
+
   const emitGuardedText = (chunk: string): void => {
     if (!chunk) return;
     if (!usageLimitChecked) {
@@ -476,12 +523,26 @@ export async function* runTurnStream(
         (isPseudo200UsageLimitPrefix(usageLimitPrefixBuf) || isPseudo200UsageLimitText(usageLimitPrefixBuf));
       if (mightBePseudoLimit) return;
       usageLimitChecked = true;
-      flushPendingRoutedThinking();
       const flushed = usageLimitPrefixBuf;
       usageLimitPrefixBuf = "";
+      if (hijackGuardActive) {
+        hijackGuardBuf += flushed;
+        if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
+          flushHijackGuardBuffer();
+        }
+        return;
+      }
+      flushPendingRoutedThinking();
       hasEmittedText = true;
       assistantOutputText += flushed;
       push({ type: "text", text: flushed });
+      return;
+    }
+    if (hijackGuardActive) {
+      hijackGuardBuf += chunk;
+      if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
+        flushHijackGuardBuffer();
+      }
       return;
     }
     flushPendingRoutedThinking();
@@ -503,6 +564,7 @@ export async function* runTurnStream(
   let hasEmittedToolCall = false;
 
   const flushBufferedTextBeforeToolCall = () => {
+    flushHijackGuardBuffer();
     if (usageLimitPrefixBuf) {
       usageLimitChecked = true;
       flushPendingRoutedThinking();
@@ -562,20 +624,48 @@ export async function* runTurnStream(
         return;
       }
       usageLimitChecked = true;
-      flushPendingRoutedThinking();
       const flushed = usageLimitPrefixBuf;
       usageLimitPrefixBuf = "";
-      hasEmittedText = true;
-      assistantOutputText += flushed;
-      push({ type: "text", text: flushed });
+      if (hijackGuardActive) {
+        hijackGuardBuf += flushed;
+      } else {
+        flushPendingRoutedThinking();
+        hasEmittedText = true;
+        assistantOutputText += flushed;
+        push({ type: "text", text: flushed });
+      }
     } else {
       usageLimitChecked = true;
-      flushPendingRoutedThinking();
+      if (!hijackGuardActive) {
+        flushPendingRoutedThinking();
+      }
     }
     let stopReason: "stop" | "tool_calls" = "stop";
     let emittedToolCalls: Array<{ id: string; name: string }> = [];
-    if (toolFilter) {
-      const { ordered: finalOrdered } = toolFilter.flushIncremental();
+    const finalOrdered = toolFilter ? toolFilter.flushIncremental().ordered : [];
+    const hasFinalToolEvents = finalOrdered.some((item) => item.kind !== "text");
+    if (hijackGuardActive && completedStreamToolCalls.length === 0 && !hasFinalToolEvents) {
+      let deferredTail = "";
+      for (const item of finalOrdered) {
+        if (item.kind === "text") {
+          const cleanRem = uiTagSanitizer.feed(item.text);
+          if (cleanRem) deferredTail += cleanRem;
+        }
+      }
+      const tailText = uiTagSanitizer.flush();
+      if (tailText) deferredTail += tailText;
+      if (isLikelyCloudToolHijackReply(hijackGuardBuf + deferredTail)) {
+        abortForCloudToolHijack("AWS Quick fast mode emitted cloud-tool hijack refusal instead of client <tool_call>.");
+        return;
+      }
+      flushHijackGuardBuffer();
+      if (deferredTail) {
+        hasEmittedText = true;
+        assistantOutputText += deferredTail;
+        push({ type: "text", text: deferredTail });
+      }
+    } else {
+      flushHijackGuardBuffer();
       for (const item of finalOrdered) {
         if (item.kind === "text") {
           const cleanRem = uiTagSanitizer.feed(item.text);
@@ -588,12 +678,12 @@ export async function* runTurnStream(
           emitStreamingToolEvents([item]);
         }
       }
-    }
-    const tailText = uiTagSanitizer.flush();
-    if (tailText) {
-      hasEmittedText = true;
-      assistantOutputText += tailText;
-      push({ type: "text", text: tailText });
+      const tailText = uiTagSanitizer.flush();
+      if (tailText) {
+        hasEmittedText = true;
+        assistantOutputText += tailText;
+        push({ type: "text", text: tailText });
+      }
     }
     if (pendingLateRoutingCorrection) {
       const corrected = pendingLateRoutingCorrection;
@@ -1129,9 +1219,21 @@ export async function* runTurnStream(
         thinkingOnlyStartedAt = 0;
         touchIdleTimer();
         if (checkCumulativeNoOutputCap()) return;
+        const cloudToolName =
+          typeof payload.tool_name === "string"
+            ? payload.tool_name
+            : typeof payload.name === "string"
+              ? payload.name
+              : undefined;
+        if (hijackGuardActive && !hasEmittedToolCall && isCloudLocalHijackTool(cloudToolName)) {
+          abortForCloudToolHijack(
+            `AWS Quick fast mode invoked cloud tool '${cloudToolName}' instead of client <tool_call>.`,
+          );
+          return;
+        }
         proto.onCloudToolStart(
           typeof payload.tool_id === "string" ? payload.tool_id : undefined,
-          typeof payload.tool_name === "string" ? payload.tool_name : undefined,
+          cloudToolName,
         );
         continue;
       }
@@ -1282,7 +1384,7 @@ export async function* runTurnStream(
           contextPercent: rawContextPercent,
           ...(resolvedModelId ? { resolvedModel: resolvedModelId } : {}),
         });
-        if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || outputTokens > 0)) {
+        if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || outputTokens > 0)) {
           clearPostUsageTimer();
           const usageThreadId = String(ev.thread_id || threadId);
           postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
@@ -1291,7 +1393,7 @@ export async function* runTurnStream(
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
-        if (hasEmittedText || sawRealThinking || usageLimitPrefixBuf.length > 0) {
+        if (hasEmittedText || sawRealThinking || usageLimitPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
           finalizeTurn(String(ev.thread_id || threadId), false);
         } else {
           clearAllStreamTimers();
@@ -1394,7 +1496,7 @@ export async function* runTurnStream(
     if (!ended) {
       // If upstream already delivered usage & text/tool call (with no pending cloud tools) and dropped the
       // socket right before `turn_complete`, finalize cleanly instead of failing the turn with 502.
-      if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0)) {
+      if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || hijackGuardBuf.length > 0)) {
         finalizeTurn(activeKernelThreadId || threadId, false);
         return;
       }

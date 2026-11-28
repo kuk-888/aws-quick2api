@@ -11804,4 +11804,328 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
     assert.equal(df1.events.length + df2.events.length, 0);
     assert.equal(df1.text + df2.remainingText, docText);
   });
+
+  it("early-stops fast-mode cloud file/outpost tool hijacks while passing legitimate client <tool_call> and web_search turns", async () => {
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const {
+      encodeEventStream,
+      encodeCloudInputFrame,
+      decodeCloudOutputFrame,
+    } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+    const { runTurnStream } = await import("../src/core/turn-stream-runner.js");
+    const {
+      StreamingToolCallFilter,
+      buildFastClientToolPromptReminder,
+      isCloudLocalHijackTool,
+      isLikelyCloudToolHijackReply,
+    } = await import("../src/core/tool-bridge.js");
+    const { StreamingUiTagSanitizer } = await import("../src/core/ui-tag-sanitizer.js");
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    // 1) Helpers identify observed cloud hijack tools, refusal replies, and build concise reminders
+    assert.equal(isCloudLocalHijackTool("folder_list"), true);
+    assert.equal(isCloudLocalHijackTool("RIPGREP"), true);
+    assert.equal(isCloudLocalHijackTool("list_outposts"), true);
+    assert.equal(isCloudLocalHijackTool("web_search"), false);
+    assert.equal(isLikelyCloudToolHijackReply('Error: Unknown tool: Bash'), true);
+    assert.equal(isLikelyCloudToolHijackReply("Everything looks normal."), false);
+
+    const rem = buildFastClientToolPromptReminder(
+      [{ name: "Bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }],
+      false,
+    );
+    assert.ok(rem.includes("folder_list") && rem.includes("ripgrep") && rem.includes("list_outposts"));
+    assert.ok(rem.includes('<tool_call>{"name":"Bash"'));
+    const escalatedRem = buildFastClientToolPromptReminder(
+      [{ name: "Grep", inputSchema: { type: "object", properties: { pattern: { type: "string" } } } }],
+      true,
+    );
+    assert.ok(escalatedRem.includes("CRITICAL LOCAL TOOL PROTOCOL"));
+    assert.ok(escalatedRem.includes('<tool_call>{"name":"Grep"'));
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    type Scenario = "cloud_tool_hijack" | "unknown_tool_refusal" | "normal_client_tool" | "allowed_web_search";
+    let activeScenario: Scenario = "cloud_tool_hijack";
+    let sawStopGeneration = false;
+
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((res) => wss.once("listening", res));
+    const port = (wss.address() as { port: number }).port;
+    wss.on("connection", (sock) => {
+      sock.on("message", (raw) => {
+        let inner: { type?: string; payload?: Record<string, unknown> } | undefined;
+        try {
+          const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+          if (outer.payload?.payload) {
+            inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8"));
+          }
+        } catch {
+          return;
+        }
+        if (!inner) return;
+        if (inner.type === "session_connect") {
+          sendCloudOut(sock, { type: "session_established", payload: {} });
+        } else if (inner.type === "stop_generation") {
+          sawStopGeneration = true;
+        } else if (inner.type === "user_message") {
+          const tid = String(inner.payload?.thread_id || "th-hijack");
+          sendCloudOut(sock, { type: "message_start", thread_id: tid, message_id: "asst-1", payload: {} });
+          if (activeScenario === "cloud_tool_hijack") {
+            sendCloudOut(sock, { type: "text_delta", thread_id: tid, payload: { delta: "Let me check if I can access this directory." } });
+            sendCloudOut(sock, { type: "tool_start", thread_id: tid, payload: { tool_id: "tu_1", tool_name: "folder_list" } });
+          } else if (activeScenario === "unknown_tool_refusal") {
+            sendCloudOut(sock, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: 'Cannot run shell command: "Unknown tool: Bash".' },
+            });
+            sendCloudOut(sock, { type: "message_complete", thread_id: tid, payload: {} });
+          } else if (activeScenario === "normal_client_tool") {
+            sendCloudOut(sock, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: 'Searching the codebase.<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>' },
+            });
+            sendCloudOut(sock, { type: "message_complete", thread_id: tid, payload: {} });
+          } else if (activeScenario === "allowed_web_search") {
+            sendCloudOut(sock, { type: "tool_start", thread_id: tid, payload: { tool_id: "tu_web", tool_name: "web_search" } });
+            sendCloudOut(sock, { type: "tool_result", thread_id: tid, payload: { tool_id: "tu_web", tool_name: "web_search" } });
+            sendCloudOut(sock, { type: "text_delta", thread_id: tid, payload: { delta: "Search summary complete." } });
+            sendCloudOut(sock, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+        }
+      });
+    });
+
+    const warmPool = new WarmSessionPool({ maxWarmSessions: 4, warmSessionTtlMs: 60_000 });
+    const usageTracker = new UsageTracker();
+    const runScenario = async (scenario: Scenario) => {
+      activeScenario = scenario;
+      sawStopGeneration = false;
+      const ws = new WsClient(`ws://127.0.0.1:${port}`);
+      const turn = parseChatCompletionsRequest({
+        model: "quick-fast",
+        messages: [{ role: "user", content: "Locate foo in repo" }],
+        tools: [{ type: "function", function: { name: "Bash", parameters: { type: "object", properties: { command: { type: "string" } } } } }],
+      });
+      const events: Array<{ type: string; text?: string; name?: string; stopReason?: string }> = [];
+      let caught: unknown;
+      try {
+        for await (const ev of runTurnStream({
+          ws,
+          isReusedOpenWs: false,
+          encodeFrame: encodeCloudInputFrame,
+          decodeFrame: decodeCloudOutputFrame,
+          isWeb: false,
+          surfaceType: "QUICK_WORK_DESKTOP_MAC",
+          appVersion: "1.0",
+          surfaceName: "desktop",
+          outpostId: "op1",
+          turn,
+          apiKey: "oauth:mock",
+          slotId: "slot-hijack",
+          execMode: "incognito",
+          selection: { model: "quick-fast", agentMode: "fast", thinkingEffort: "off" },
+          isIncognito: true,
+          isWarmIncremental: false,
+          isInternalHelperCall: false,
+          guardFastCloudToolHijack: true,
+          threadId: `th-${scenario}`,
+          effectiveRootThreadId: `th-${scenario}`,
+          chunks: ["Locate foo in repo"],
+          effectiveCustomPrompt: "sys",
+          attachments: [],
+          rawPromptForRephrase: "Locate foo in repo",
+          toolFilter: new StreamingToolCallFilter(new Set(["Bash"])),
+          uiTagSanitizer: new StreamingUiTagSanitizer(),
+          runMaxTimeoutMs: 5_000,
+          runIdleTimeoutMs: 5_000,
+          showRoutedModelInThinking: false,
+          webSearchEnabled: false,
+          usageTracker,
+          warmPool,
+        })) {
+          if (ev.type === "text") events.push({ type: "text", text: ev.text });
+          else if (ev.type === "tool_call_end") events.push({ type: "tool_call_end", name: ev.call.name });
+          else if (ev.type === "done") events.push({ type: "done", stopReason: ev.stopReason });
+        }
+      } catch (err) {
+        caught = err;
+      }
+      return { events, caught, getSawStopGeneration: () => sawStopGeneration };
+    };
+
+    try {
+      const rHijack = await runScenario("cloud_tool_hijack");
+      assert.equal((rHijack.caught as { code?: string })?.code, "cloud_tool_hijack");
+      assert.equal(rHijack.events.filter((e) => e.type === "text").length, 0, "pre-hijack filler text must not leak to client");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(rHijack.getSawStopGeneration(), true, "must send stop_generation when aborting cloud tool hijack");
+
+      const rRefusal = await runScenario("unknown_tool_refusal");
+      assert.equal((rRefusal.caught as { code?: string })?.code, "cloud_tool_hijack");
+      assert.equal(rRefusal.events.filter((e) => e.type === "text").length, 0, "Unknown tool refusal must not leak to client");
+
+      const rNormal = await runScenario("normal_client_tool");
+      assert.equal(rNormal.caught, undefined);
+      assert.equal(rNormal.events.filter((e) => e.type === "text").map((e) => e.text).join(""), "Searching the codebase.");
+      assert.equal(rNormal.events.find((e) => e.type === "tool_call_end")?.name, "Bash");
+      assert.equal(rNormal.events.find((e) => e.type === "done")?.stopReason, "tool_calls");
+
+      const rWeb = await runScenario("allowed_web_search");
+      assert.equal(rWeb.caught, undefined);
+      assert.equal(rWeb.events.filter((e) => e.type === "text").map((e) => e.text).join(""), "Search summary complete.");
+    } finally {
+      warmPool.disposeAll();
+      await new Promise<void>((res) => wss.close(() => res()));
+    }
+  });
+
+  it("auto-retries fast-mode cloud_tool_hijack once on a fresh cold thread with escalated reminder while keeping fast mode by default", async () => {
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    const capturedFrames: Array<Record<string, unknown>> = [];
+    const stopThreadIds: string[] = [];
+
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((res) => wss.once("listening", res));
+    const port = (wss.address() as { port: number }).port;
+    wss.on("connection", (sock) => {
+      sock.on("message", (raw) => {
+        let inner: { type?: string; payload?: Record<string, unknown> } | undefined;
+        try {
+          const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+          if (outer.payload?.payload) {
+            inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8"));
+          }
+        } catch {
+          return;
+        }
+        if (!inner) return;
+        if (inner.type === "session_connect") {
+          sendCloudOut(sock, { type: "session_established", payload: {} });
+        } else if (inner.type === "stop_generation") {
+          stopThreadIds.push(String(inner.payload?.thread_id || ""));
+        } else if (inner.type === "user_message") {
+          const p = (inner.payload || {}) as Record<string, unknown>;
+          capturedFrames.push(p);
+          const tid = String(p.thread_id || "th");
+          sendCloudOut(sock, { type: "message_start", thread_id: tid, message_id: `asst-${capturedFrames.length}`, payload: {} });
+          if (capturedFrames.length === 1) {
+            // Attempt 1: fast mode ignores reminder and invokes cloud `ripgrep`
+            sendCloudOut(sock, { type: "text_delta", thread_id: tid, payload: { delta: "Let me search locally first." } });
+            sendCloudOut(sock, { type: "tool_start", thread_id: tid, payload: { tool_id: "tu_cloud", tool_name: "ripgrep" } });
+          } else {
+            // Attempt 2: escalated retry emits clean client `<tool_call>`
+            sendCloudOut(sock, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: '<tool_call>{"name":"Grep","arguments":{"pattern":"init","path":"src"}}</tool_call>' },
+            });
+            sendCloudOut(sock, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 40, output_tokens: 18 } });
+            sendCloudOut(sock, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+        }
+      });
+    });
+
+    const fakeOAuthKey =
+      "oauth:" +
+      Buffer.from(
+        JSON.stringify({
+          v: 1,
+          region: "us-east-1",
+          issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+          wsHost: "qbs-cell000.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+          clientId: "cid-hijack-retry",
+          clientSecret: "csec-hijack-retry",
+          refreshToken: "rtok-hijack-retry",
+          accessToken: "atok-valid-hijack-retry",
+          expiresAt: Date.now() + 3_600_000,
+        }),
+        "utf8",
+      ).toString("base64url");
+
+    const cfg = loadConfigFromEnv({
+      HOST: "127.0.0.1",
+      PORT: "0",
+      GATEWAY_TOKEN: "sk-aq-hijack-retry-test-token-12345",
+      QUICK_TOKENS: fakeOAuthKey,
+      AUTO_ENSURE_CODING_AGENT: "false",
+    });
+    const keyPool = new UpstreamKeyPool(cfg);
+    const usageTracker = new UsageTracker();
+    const engine = new QuickExecutionEngine({
+      config: cfg,
+      usageTracker,
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${port}`) as unknown as import("ws").default,
+    });
+
+    try {
+      const turn = parseChatCompletionsRequest({
+        model: "quick-fast",
+        stream: true,
+        messages: [{ role: "user", content: "Find init in src" }],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "Grep",
+              parameters: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" } } },
+            },
+          },
+        ],
+      });
+
+      const outTexts: string[] = [];
+      const outCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      let doneReason: string | undefined;
+      for await (const ev of engine.executeTurnWithPool(turn, keyPool)) {
+        if (ev.type === "text") outTexts.push(ev.text);
+        else if (ev.type === "tool_call_end") outCalls.push({ name: ev.call.name, args: ev.call.argsObject });
+        else if (ev.type === "done") doneReason = ev.stopReason;
+      }
+
+      assert.equal(capturedFrames.length, 2, "must auto-retry exactly once after cloud_tool_hijack");
+      assert.equal(capturedFrames[0]!.agent_mode, "fast");
+      assert.equal(capturedFrames[1]!.agent_mode, "fast", "must keep fast mode by default");
+      assert.notEqual(capturedFrames[0]!.thread_id, capturedFrames[1]!.thread_id, "retry must start a fresh cold thread");
+      assert.ok(String(capturedFrames[0]!.text || "").includes("Local client tool execution protocol"));
+      assert.ok(String(capturedFrames[1]!.text || "").includes("CRITICAL LOCAL TOOL PROTOCOL"));
+      assert.equal(outTexts.join(""), "", "aborted attempt text must not leak to client");
+      assert.deepEqual(outCalls, [{ name: "Grep", args: { pattern: "init", path: "src" } }]);
+      assert.equal(doneReason, "tool_calls");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(stopThreadIds.includes(String(capturedFrames[0]!.thread_id)), "must send stop_generation for hijacked thread");
+    } finally {
+      await engine.disposeAll();
+      await new Promise<void>((res) => wss.close(() => res()));
+    }
+  });
 });
