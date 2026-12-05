@@ -16,6 +16,7 @@ import type {
   ExecutionLaneTurnHandle,
 } from "./execution-lanes.js";
 import { buildFastClientToolPromptReminder } from "./tool-bridge.js";
+import type { NormalizedTool } from "./types.js";
 
 /**
  * Task-lane thread derivation (`quick-opus55` over the existing WebSocket transport).
@@ -96,7 +97,11 @@ export interface TaskLanePlanParams {
   priorAssistantTurns: number;
   /** Cryptographic hash of prior conversation history (must match `expectedPrefixHashes` for incremental). */
   priorPrefixHash?: string;
-  /** Hash of the effective `customPrompt` (since task_stream inlines system prompts into Turn 1). */
+  /**
+   * Hash identifying the client's own instructions (`turn.systemPromptStable`, without per-turn
+   * runtime notices). Part of the registry key, so two clients with different instructions never
+   * share an upstream thread even when their conversations open with the same message.
+   */
   systemPromptHash?: string;
   /** Sorted active client tool-name signature (detects mid-conversation tool list changes). */
   toolSignature?: string;
@@ -207,8 +212,16 @@ export class TaskLaneRegistry {
     scope: string | undefined,
     conversationKey: string | undefined,
     systemPromptHash?: string,
+    toolSignature?: string,
   ): string {
-    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}`;
+    // Requests for one conversation can declare different tool lists: the main turn's tools, a
+    // sub-agent's wider set, or none at all for completion checks, titles and summaries. They all
+    // arrive at the same conversation position with the same history, but the prefix hash chain is
+    // seeded by the tool signature, so their hashes never match a thread recorded under another
+    // signature. Sharing one key they would keep rotating each other onto a cold replay — measured
+    // on a 500-message session, where a single side request re-sent ~750K chars. Each tool list
+    // therefore keeps a thread of its own, keyed by the signature itself.
+    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}|${toolSignature || "-"}`;
   }
 
   private acquireInflight(key: string, threadId: string, trackKey: boolean): void {
@@ -263,7 +276,13 @@ export class TaskLaneRegistry {
    * - entry has not exceeded `idleTtlMs`
    */
   plan(params: TaskLanePlanParams): TaskLanePlan {
-    const key = this.keyOf(params.anchorAgentId, params.scope, params.conversationKey, params.systemPromptHash);
+    const key = this.keyOf(
+      params.anchorAgentId,
+      params.scope,
+      params.conversationKey,
+      params.systemPromptHash,
+      params.toolSignature,
+    );
     const priorTurns = Number.isFinite(params.priorAssistantTurns) ? Math.max(0, Math.trunc(params.priorAssistantTurns)) : 0;
     const now = params.now ?? Date.now();
     const idleTtlMs = params.idleTtlMs !== undefined ? params.idleTtlMs : getTaskLaneIdleTtlMs();
@@ -524,9 +543,54 @@ export function normalizeSystemPromptForHash(raw: string): string {
     .replace(/\b1[6-9]\d{8,11}\b/g, "<TS>");
 }
 
+/**
+ * Hash of the normalized prompt. The registry key hashes `turn.systemPromptStable` (the client's own
+ * instructions), the re-send decision hashes the whole prompt; see `TaskLanePlanParams`.
+ */
+export function hashSystemPromptForTaskLane(prompt: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(normalizeSystemPromptForHash(prompt))
+    .digest("hex")
+    .slice(0, 16);
+}
+
 function buildToolSignature(tools: readonly { name: string }[]): string {
   if (!tools.length) return "";
   return tools.map((t) => t.name.trim()).sort().join(",");
+}
+
+/**
+ * Decides what the task lane sends as the prompt for one turn.
+ *
+ * - Cold turn, or a tool list that changed since the thread was last used: the whole prompt, so the
+ *   thread gets the client's instructions and the current schemas.
+ * - Incremental turn with client tools: the thread already holds the instructions and schemas, so
+ *   only the formatting reminder plus the `role: "system"` notices this turn brought (token budget,
+ *   changed working directory, todo reminder). Re-sending the whole prompt would carry every earlier
+ *   notice again and grow with the conversation.
+ * - Incremental turn without tools: nothing, as before.
+ */
+export function resolveTaskLanePrompt(params: {
+  customPrompt: string | null;
+  incremental: boolean;
+  toolSignatureUnchanged: boolean;
+  hasActiveClientTools: boolean;
+  tools: readonly NormalizedTool[];
+  perTurnSystemNotice?: string;
+}): { customPrompt: string | null; inlineCustomPromptMode?: "caller_context" | "raw" } {
+  if (!params.customPrompt) return { customPrompt: null };
+  if (!params.incremental || (params.hasActiveClientTools && !params.toolSignatureUnchanged)) {
+    return { customPrompt: params.customPrompt, inlineCustomPromptMode: "caller_context" };
+  }
+  if (!params.hasActiveClientTools) return { customPrompt: null };
+  const compactReminder = buildFastClientToolPromptReminder(params.tools);
+  if (!compactReminder) return { customPrompt: null };
+  const notice = params.perTurnSystemNotice?.trim();
+  return {
+    customPrompt: notice ? `${compactReminder}\n\n${notice}` : compactReminder,
+    inlineCustomPromptMode: "raw",
+  };
 }
 
 /**
@@ -631,12 +695,12 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
       const stateless = !this.resolveStateful(input.runtimeConfig);
       const toolSignature = input.hasActiveClientTools ? buildToolSignature(input.turn.tools) : "";
-      const systemPromptHash = input.customPrompt
-        ? crypto
-            .createHash("sha256")
-            .update(normalizeSystemPromptForHash(input.customPrompt))
-            .digest("hex")
-            .slice(0, 16)
+      // `TASK_LANE_KEY_SYSTEM_PROMPT=full` restores the upstream key, which hashed the whole prompt and so
+      // rotated the thread on every system-prompt change.
+      const promptKeyHash = input.customPrompt
+        ? process.env.TASK_LANE_KEY_SYSTEM_PROMPT === "full"
+          ? hashSystemPromptForTaskLane(input.customPrompt)
+          : hashSystemPromptForTaskLane(input.turn.systemPromptStable ?? input.customPrompt)
         : "";
       const plan = this.registry.plan({
         anchorAgentId: anchor.agentId,
@@ -644,7 +708,7 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         scope: input.turn.scope,
         priorAssistantTurns: input.turn.priorAssistantTurns ?? 0,
         priorPrefixHash: input.turn.priorPrefixHash,
-        systemPromptHash,
+        systemPromptHash: promptKeyHash,
         toolSignature,
         incognito: stateless,
         forceColdReplay: Boolean(input.forceColdReplay),
@@ -663,20 +727,14 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       // pass it as `customPrompt` with `inlineCustomPromptMode` so `finalizePromptChunksAndOutOfBandText`
       // reserves exact byte headroom and folds it directly into the FINAL WS message frame right
       // beside the user's latest turn.
-      let laneCustomPrompt: string | null = null;
-      let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
-      if (input.customPrompt) {
-        if (!plan.incremental || (input.hasActiveClientTools && !plan.toolSignatureUnchanged)) {
-          laneCustomPrompt = input.customPrompt;
-          inlineCustomPromptMode = "caller_context";
-        } else if (input.hasActiveClientTools) {
-          const compactReminder = buildFastClientToolPromptReminder(input.turn.tools);
-          if (compactReminder) {
-            laneCustomPrompt = compactReminder;
-            inlineCustomPromptMode = "raw";
-          }
-        }
-      }
+      const lanePrompt = resolveTaskLanePrompt({
+        customPrompt: input.customPrompt,
+        incremental: plan.incremental,
+        toolSignatureUnchanged: plan.toolSignatureUnchanged,
+        hasActiveClientTools: input.hasActiveClientTools,
+        tools: input.turn.tools,
+        perTurnSystemNotice: input.turn.systemPromptPerTurn,
+      });
 
       let released = false;
       let completed = false;
@@ -685,8 +743,8 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         threadId: plan.threadId,
         incremental: plan.incremental,
         allowTaskStreamScope: true,
-        customPrompt: laneCustomPrompt,
-        ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
+        customPrompt: lanePrompt.customPrompt,
+        ...(lanePrompt.inlineCustomPromptMode ? { inlineCustomPromptMode: lanePrompt.inlineCustomPromptMode } : {}),
         overridePromptText: input.overridePromptText,
         onTurnCompleted: (nextPrefixHashes) => {
           completed = true;

@@ -9,12 +9,13 @@ import {
   type ToolChoiceMode,
   type TurnTokenMetrics
 } from "../core/types.js";
-import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
+import { buildToolNamesSignature, computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId, resolveModelSelection } from "../services/model-catalog.js";
 import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
+import { splitSupersededSystemNotices } from "./system-notices.js";
 
 function flattenAnthropicSystem(system: unknown): string | undefined {
   if (typeof system === "string") return system.trim() || undefined;
@@ -357,6 +358,12 @@ interface AnthropicTurnLine extends HashableDialogItem {
   formattedLine: string;
 }
 
+export {
+  splitSupersededSystemNotices,
+  VOLATILE_SYSTEM_NOTICE_FAMILIES,
+  type SystemNoticeEntry,
+} from "./system-notices.js";
+
 export function parseAnthropicMessagesRequest(
   body: unknown,
   headers: Record<string, string | string[] | undefined> = {},
@@ -383,7 +390,16 @@ export function parseAnthropicMessagesRequest(
 
   const requestedModel = requireModelField(body);
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
-  const midConversationSystemParts: string[] = [];
+  // `role: "system"` messages before the first user/assistant message carry the client's instructions;
+  // later ones are per-turn runtime notices (see `ParsedProtocolTurn.systemPromptStable`).
+  const leadingSystemParts: string[] = [];
+  // Notices that arrived with this turn: the `role: "system"` messages after the last user/assistant one.
+  const perTurnSystemParts: string[] = [];
+  // `role: "system"` notices sent after the conversation started; split into current and superseded below.
+  const midSystemNotices: Array<{ text: string; index: number; isPerTurn: boolean; round: number }> = [];
+  let seenNonSystemMessage = false;
+  // Index of the last user/assistant message seen so far: the turn a notice belongs to.
+  let lastNonSystemSeen = -1;
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
@@ -411,11 +427,11 @@ export function parseAnthropicMessagesRequest(
     // deferred tools, available agents/skills). Route them into `systemPrompt` instead of
     // coercing them into `[USER]:` after the user's real request.
     if (rawMsg.role === "system") {
+      const parts: string[] = [];
       if (typeof rawMsg.content === "string") {
         const s = rawMsg.content.trim();
-        if (s) midConversationSystemParts.push(s);
+        if (s) parts.push(s);
       } else if (Array.isArray(rawMsg.content)) {
-        const parts: string[] = [];
         for (const block of rawMsg.content) {
           if (typeof block === "string") {
             if (block.trim()) parts.push(block.trim());
@@ -427,10 +443,22 @@ export function parseAnthropicMessagesRequest(
             }
           }
         }
-        if (parts.length > 0) midConversationSystemParts.push(parts.join("\n\n"));
+      }
+      if (parts.length > 0) {
+        const joined = parts.join("\n\n");
+        if (!seenNonSystemMessage) {
+          leadingSystemParts.push(joined);
+        } else {
+          // Only notices sent after the conversation started can have been superseded by a later one.
+          const isPerTurn = msgIndex > lastNonSystemIndex;
+          midSystemNotices.push({ text: joined, index: msgIndex, isPerTurn, round: lastNonSystemSeen });
+          if (isPerTurn) perTurnSystemParts.push(joined);
+        }
       }
       return;
     }
+    seenNonSystemMessage = true;
+    lastNonSystemSeen = msgIndex;
     const role: "user" | "assistant" = rawMsg.role === "assistant" ? "assistant" : "user";
     const isLastMessage = msgIndex === lastNonSystemIndex;
 
@@ -560,8 +588,14 @@ export function parseAnthropicMessagesRequest(
     }
   });
 
-  const combinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
+  const splitNotices = splitSupersededSystemNotices(midSystemNotices);
+  const combinedSystemParts = [rawSystemPrompt, ...leadingSystemParts, ...splitNotices.kept.map((n) => n.text)].filter(
+    (s): s is string => Boolean(s),
+  );
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
+  const stableSystemParts = [rawSystemPrompt, ...leadingSystemParts].filter((s): s is string => Boolean(s));
+  const systemPromptStable = stableSystemParts.length > 0 ? stableSystemParts.join("\n\n") : undefined;
+  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
 
   const lastItem = items[items.length - 1];
   const hasAssistantPrefill = Boolean(
@@ -576,7 +610,7 @@ export function parseAnthropicMessagesRequest(
     ? `${baseTranscriptText}\n\n[CONTINUE_ASSISTANT_PREFILL]: Continue seamlessly immediately after the exact assistant prefix above without repeating the prefix or adding preamble.`
     : baseTranscriptText;
 
-  const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
+  const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemPrompt || "",
     toolNamesSignature: toolSig,
@@ -595,6 +629,8 @@ export function parseAnthropicMessagesRequest(
     rawBody,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
+    ...(systemPromptStable ? { systemPromptStable } : {}),
+    ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredOutputPrompt ? { structuredOutputPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,

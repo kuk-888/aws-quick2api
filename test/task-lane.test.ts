@@ -11,7 +11,9 @@ import {
   TaskLaneRegistry,
   TaskLaneStrategy,
   _taskLaneThreadIdForTest,
+  hashSystemPromptForTaskLane,
   normalizeSystemPromptForHash,
+  resolveTaskLanePrompt,
   type RetiredTaskThread,
 } from "../src/core/task-lane.js";
 import {
@@ -727,6 +729,429 @@ describe("task lane thread derivation", () => {
     );
   });
 
+  it("keeps the thread incremental when the client appends per-turn system notices, while still isolating distinct clients", () => {
+    const reg = new TaskLaneRegistry();
+    const instructions = "You are a coding agent. ".repeat(60) + "Follow the user's instructions carefully.";
+    const toolSig = "Bash,Read";
+    const keyHash = (prompt: string) => hashSystemPromptForTaskLane(prompt);
+
+    // Turn 1: the client's instructions only.
+    const t1 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: keyHash(instructions),
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(t1.incremental, false);
+    assert.equal(
+      reg.markCompleted(t1.key, t1.threadId, 0, ["h1"], t1.generation, toolSig, undefined, undefined),
+      true,
+    );
+    reg.releaseInflight(t1.key, t1.threadId);
+
+    // ZCode-style clients merge a fresh `role: "system"` notice (token budget, cwd, todo reminder)
+    // into the system prompt after every turn. `TaskLaneStrategy.prepareTurn` hashes only the stable
+    // instructions for the key, so turns 2 and 3 keep hitting the same thread.
+    assert.notEqual(
+      hashSystemPromptForTaskLane(`${instructions}\n\n<total_token>14909199 tokens left</total_token>`),
+      keyHash(instructions),
+      "sanity: the whole-prompt hash would have moved, which is what rotated the thread before",
+    );
+    const t2 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "h1",
+      systemPromptHash: keyHash(instructions),
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(t2.incremental, true, "an appended per-turn notice must not rotate the thread");
+    assert.equal(t2.threadId, t1.threadId);
+    assert.equal(t2.toolSignatureUnchanged, true);
+    assert.equal(
+      reg.markCompleted(t2.key, t2.threadId, 1, ["h2"], t2.generation, toolSig, undefined, undefined),
+      true,
+    );
+    reg.releaseInflight(t2.key, t2.threadId);
+
+    const t3 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 2,
+      priorPrefixHash: "h2",
+      systemPromptHash: keyHash(instructions),
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(t3.incremental, true);
+    assert.equal(t3.threadId, t1.threadId);
+    reg.releaseInflight(t3.key, t3.threadId);
+
+    // Isolation is untouched: different leading instructions never share a thread, even with the same
+    // first message and prefix hash.
+    const translator = "You are a translator. Follow the user's instructions carefully.";
+    assert.notEqual(keyHash(instructions), keyHash(translator));
+    const a0 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_same_msg",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: keyHash(instructions),
+      incognito: false,
+    });
+    assert.equal(
+      reg.markCompleted(a0.key, a0.threadId, 0, ["same_ok"], a0.generation, undefined, undefined),
+      true,
+    );
+    reg.releaseInflight(a0.key, a0.threadId);
+    const b0 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_same_msg",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: keyHash(translator),
+      incognito: false,
+    });
+    assert.notEqual(b0.key, a0.key, "distinct leading instructions must stay on separate registry keys");
+    assert.notEqual(b0.threadId, a0.threadId);
+    reg.releaseInflight(b0.key, b0.threadId);
+    const a1 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_same_msg",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "same_ok",
+      systemPromptHash: keyHash(instructions),
+      incognito: false,
+    });
+    assert.equal(a1.incremental, true, "session A keeps its own thread");
+    assert.equal(a1.threadId, a0.threadId);
+    reg.releaseInflight(a1.key, a1.threadId);
+  });
+
+  it("keeps a tool-less side request at the same conversation position off the main thread", () => {
+    // After the main turn N answers, clients such as ZCode send a tool-less "is this complete?"
+    // check with exactly the same history as main turn N+1: same conversation key, same prior turn
+    // count, same priorPrefixHash. If it reused the main thread it would append its own question
+    // there and advance the expected turn count, so the real turn N+1 would miss and cold replay.
+    const reg = new TaskLaneRegistry();
+    const stable = hashSystemPromptForTaskLane("You are a coding agent.");
+    const toolSig = "Bash,Read";
+
+    const main0 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: stable,
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    reg.markCompleted(main0.key, main0.threadId, 0, ["after_main_0"], main0.generation, toolSig, undefined, undefined);
+    reg.releaseInflight(main0.key, main0.threadId);
+
+    // The side check: same position as main turn 1, but no tools.
+    const side = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "after_main_0",
+      systemPromptHash: stable,
+      toolSignature: "",
+      incognito: false,
+    });
+    assert.notEqual(side.key, main0.key, "a tool-less side request must not map onto the main thread's key");
+    assert.equal(side.incremental, false);
+    assert.notEqual(side.threadId, main0.threadId);
+    reg.markCompleted(side.key, side.threadId, 1, ["after_side"], side.generation, "", undefined, undefined);
+    reg.releaseInflight(side.key, side.threadId);
+
+    // Main turn 1 then reuses its own thread untouched.
+    const main1 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "after_main_0",
+      systemPromptHash: stable,
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(main1.incremental, true, "the main turn must still hit its thread after the side check");
+    assert.equal(main1.threadId, main0.threadId);
+    assert.equal(main1.toolSignatureUnchanged, true);
+    reg.releaseInflight(main1.key, main1.threadId);
+  });
+
+  it("keeps a sub-agent with a different tool list on a thread of its own, both staying incremental", () => {
+    // A sub-agent request arrives at the main turn's conversation position with the same history but
+    // a wider tool list. The prefix hash chain is seeded by the tool signature, so sharing the main
+    // thread's key would rotate each side onto a cold replay every time the other one ran.
+    const reg = new TaskLaneRegistry();
+    const stable = hashSystemPromptForTaskLane("You are a coding agent.");
+    const mainSig = "Bash,Read";
+    const subSig = "Agent,Bash,Edit,Read,Write";
+    const base = { anchorAgentId: ANCHOR, conversationKey: "hdr_zcode", scope: "master", systemPromptHash: stable, incognito: false };
+
+    const main0 = reg.plan({ ...base, priorAssistantTurns: 0, toolSignature: mainSig });
+    reg.markCompleted(main0.key, main0.threadId, 0, ["after_main_0"], main0.generation, mainSig, undefined, undefined);
+    reg.releaseInflight(main0.key, main0.threadId);
+
+    const sub0 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "after_main_0", toolSignature: subSig });
+    assert.notEqual(sub0.key, main0.key, "a different tool list must not map onto the main thread's key");
+    assert.notEqual(sub0.threadId, main0.threadId);
+    assert.equal(sub0.incremental, false);
+    reg.markCompleted(sub0.key, sub0.threadId, 1, ["after_sub_0"], sub0.generation, subSig, undefined, undefined);
+    reg.releaseInflight(sub0.key, sub0.threadId);
+
+    const main1 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "after_main_0", toolSignature: mainSig });
+    assert.equal(main1.incremental, true, "the main turn must still hit its thread after the sub-agent ran");
+    assert.equal(main1.threadId, main0.threadId);
+    reg.releaseInflight(main1.key, main1.threadId);
+
+    const sub1 = reg.plan({ ...base, priorAssistantTurns: 2, priorPrefixHash: "after_sub_0", toolSignature: subSig });
+    assert.equal(sub1.incremental, true, "the sub-agent's own follow-up must stay incremental on its thread");
+    assert.equal(sub1.threadId, sub0.threadId);
+    assert.equal(sub1.toolSignatureUnchanged, true);
+    reg.releaseInflight(sub1.key, sub1.threadId);
+  });
+
+  it("splits a system prompt into the client's instructions and the notices of the current turn", async () => {
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+    const bodySystem = [{ type: "text", text: "You are a coding agent." }];
+    const environment = "# Environment\n - Primary working directory: /repo";
+    // A notice of a kind the parser does not recognise as volatile: it is kept whatever its age.
+    const staleNotice = "<total_token>14880699 tokens left";
+    const freshNotice = "# Environment update\n - Primary working directory: /repo/sub (was /repo)";
+    const messages = [
+      { role: "system", content: environment },
+      { role: "user", content: "run the tests" },
+      { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "pwd" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "/repo" }] },
+      { role: "system", content: staleNotice },
+      { role: "assistant", content: [{ type: "text", text: "Done." }] },
+      { role: "user", content: "now lint" },
+      { role: "system", content: freshNotice },
+    ];
+
+    const turn = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, system: bodySystem, messages }, {}, undefined);
+    // An unrecognised notice merges in as before; the environment update it is followed by is the
+    // newest of its family and is kept too (see the dedicated superseded-notices test below).
+    assert.equal(turn.systemPrompt, ["You are a coding agent.", environment, staleNotice, freshNotice].join("\n\n"));
+    // Stable = the top-level system field plus the leading system messages.
+    assert.equal(turn.systemPromptStable, ["You are a coding agent.", environment].join("\n\n"));
+    // Per turn = only the system messages after the last user/assistant message.
+    assert.equal(turn.systemPromptPerTurn, freshNotice);
+
+    // Nothing new this turn: no per-turn part.
+    const noNotice = parseAnthropicMessagesRequest(
+      { model: "quick-opus55", max_tokens: 100, system: bodySystem, messages: messages.slice(0, -1) },
+      {},
+      undefined,
+    );
+    assert.equal(noNotice.systemPromptPerTurn, undefined);
+    assert.equal(noNotice.systemPromptStable, turn.systemPromptStable);
+
+    // The same split for the OpenAI chat protocol, where a `system` message after the first user
+    // message is likewise a runtime notice rather than the client's instructions.
+    const chat = parseChatCompletionsRequest(
+      { model: "quick-opus55", messages: [{ role: "system", content: "You are a coding agent." }, { role: "user", content: "hi" }, { role: "system", content: staleNotice }] },
+      {},
+      undefined,
+    );
+    assert.equal(chat.systemPromptStable, "You are a coding agent.");
+    void freshNotice;
+  });
+
+  it("sends only the formatting reminder and this turn's notices on an incremental turn", () => {
+    const tools = [{ name: "Bash", description: "run", inputSchema: { type: "object", properties: {} } }];
+    const wholePrompt = "You are a coding agent.\n\nSchemas:\n[{\"name\":\"Bash\"}]\n\n<total_token>14880699 tokens left";
+    const notice = "<total_token>14849520 tokens left";
+
+    const cold = resolveTaskLanePrompt({
+      customPrompt: wholePrompt, incremental: false, toolSignatureUnchanged: false, hasActiveClientTools: true, tools,
+    });
+    assert.equal(cold.customPrompt, wholePrompt, "a cold turn must carry the whole prompt");
+    assert.equal(cold.inlineCustomPromptMode, "caller_context");
+
+    const warm = resolveTaskLanePrompt({
+      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: true, hasActiveClientTools: true, tools, perTurnSystemNotice: notice,
+    });
+    assert.equal(warm.inlineCustomPromptMode, "raw");
+    assert.ok(warm.customPrompt!.startsWith("[Client tool formatting note:"), "the reminder must still be sent");
+    assert.ok(warm.customPrompt!.endsWith(notice), "this turn's notice must be sent");
+    assert.ok(!warm.customPrompt!.includes("You are a coding agent."), "the instructions already on the thread must not be re-sent");
+    assert.ok(!warm.customPrompt!.includes("14880699"), "earlier notices must not be re-sent");
+    assert.ok(warm.customPrompt!.length < 400, `incremental prompt must stay small (got ${warm.customPrompt!.length})`);
+
+    const warmNoNotice = resolveTaskLanePrompt({
+      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: true, hasActiveClientTools: true, tools,
+    });
+    assert.match(warmNoNotice.customPrompt!, /^\[Client tool formatting note:/);
+    assert.ok(!warmNoNotice.customPrompt!.includes("total_token"));
+
+    // A changed tool list needs the schemas again, so the whole prompt goes out.
+    const toolsChanged = resolveTaskLanePrompt({
+      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: false, hasActiveClientTools: true, tools, perTurnSystemNotice: notice,
+    });
+    assert.equal(toolsChanged.customPrompt, wholePrompt);
+    assert.equal(toolsChanged.inlineCustomPromptMode, "caller_context");
+
+    // Without client tools an incremental turn sends nothing, as before.
+    const noTools = resolveTaskLanePrompt({
+      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: true, hasActiveClientTools: false, tools: [], perTurnSystemNotice: notice,
+    });
+    assert.equal(noTools.customPrompt, null);
+  });
+
+  it("drops the superseded runtime notices from a cold replay and keeps the current ones", async () => {
+    // ZCode appends a `role: "system"` notice on nearly every turn. Over a long session they pile up
+    // and contradict each other: every earlier token budget and every earlier working directory is
+    // still there. A cold replay must state each of those facts once, as of now.
+    const { parseAnthropicMessagesRequest, splitSupersededSystemNotices } = await import("../src/protocols/anthropic.js");
+    const budget = (n: number) => `<total_tokens>${n} tokens left</total_tokens>`;
+    const envUpdate = (dir: string, was: string) => `# Environment update\n - Primary working directory: ${dir} (was ${was})`;
+    const todoReminder = "The TodoWrite tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the TodoWrite tool to track progress.";
+    const u = (content: string) => ({ role: "user", content });
+    const a = (content: string) => ({ role: "assistant", content });
+    const s = (content: string) => ({ role: "system", content });
+    const planChanged = "The user switched to a new plan: only answer questions, do not modify files.";
+    const messages = [
+      u("start"),
+      s(budget(14_900_000)),
+      a("working"),
+      s(envUpdate("/repo/sub", "/repo")),
+      u("continue"),
+      s(budget(14_800_000)),
+      s(todoReminder),
+      a("done with step 1"),
+      s(planChanged),
+      u("next"),
+      s(envUpdate("/repo/sub/deep", "/repo/sub")),
+      s(budget(14_700_000)),
+      a("done"),
+      // The current turn's notices sit after the last user/assistant message.
+      u("final question"),
+      s(budget(14_600_000)),
+      s(todoReminder),
+    ];
+
+    const turn = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages }, {}, undefined);
+    const parts = (turn.systemPrompt ?? "").split("\n\n");
+    assert.deepEqual(parts, [
+      planChanged,
+      envUpdate("/repo/sub/deep", "/repo/sub"),
+      budget(14_600_000),
+      // The earlier copy of the reminder is a verbatim repeat; only this turn's copy is kept.
+      todoReminder,
+    ], "one statement per volatile fact, plus the notices that are not volatile at all, in their original order");
+    // The instruction to change plan is not a volatile fact: it stays in force until further notice.
+    assert.ok(parts.includes(planChanged));
+    // Exactly one token budget and one working directory survive.
+    assert.equal(parts.filter((p) => p.startsWith("<total_tokens>")).length, 1);
+    assert.equal(parts.filter((p) => p.startsWith("# Environment update")).length, 1);
+    // The current turn's own notices are reported untouched.
+    assert.equal(turn.systemPromptPerTurn, [budget(14_600_000), todoReminder].join("\n\n"));
+
+    // ZCode appends the token budget to the end of some notices instead of sending it on its own,
+    // and the to-do reminder carries that turn's to-do list after its fixed first line. Both are
+    // matched by what the notice is, not by its full text, so the older ones are still superseded.
+    const withSnapshots = parseAnthropicMessagesRequest(
+      {
+        model: "quick-opus55",
+        max_tokens: 100,
+        messages: [
+          u("start"),
+          s(`# Environment update\n - Primary working directory: /repo/a (was /repo)\n\n<total_tokens>14000000 tokens left</total_tokens>`),
+          s(`${todoReminder}\n\nHere are the existing contents of your todo list:\n\n1. [in_progress] first task`),
+          a("step"),
+          s(`${todoReminder}\n\nHere are the existing contents of your todo list:\n\n1. [completed] first task\n2. [in_progress] second task`),
+          u("go on"),
+          s(`# Environment update\n - Primary working directory: /repo/b (was /repo/a)\n\n<total_tokens>13900000 tokens left`),
+        ],
+      },
+      {},
+      undefined,
+    );
+    const snapshotParts = (withSnapshots.systemPrompt ?? "").split("\n\n");
+    assert.equal(snapshotParts.filter((p) => p.startsWith("The TodoWrite tool")).length, 1, "only the newest to-do snapshot");
+    assert.ok(snapshotParts.some((p) => p.includes("2. [in_progress] second task")), "and it is the newest one");
+    assert.ok(!snapshotParts.some((p) => p.includes("/repo/a (was /repo)")), "the older working directory is gone");
+    assert.equal(withSnapshots.systemPromptPerTurn, `# Environment update\n - Primary working directory: /repo/b (was /repo/a)\n\n<total_tokens>13900000 tokens left`);
+
+    // The leading `# Environment` block is the client's stable instructions, never a superseded notice.
+    const withLeading = parseAnthropicMessagesRequest(
+      {
+        model: "quick-opus55",
+        max_tokens: 100,
+        messages: [s("# Environment\n - Primary working directory: /repo"), ...messages.slice(0, 4)],
+      },
+      {},
+      undefined,
+    );
+    assert.equal(withLeading.systemPromptStable, "# Environment\n - Primary working directory: /repo");
+    assert.ok((withLeading.systemPrompt ?? "").startsWith("# Environment\n - Primary working directory: /repo\n\n"));
+
+    // The pure helper: an unrecognised notice is never superseded, and the newest of a family wins
+    // even when the newest one belongs to the current turn.
+    const { kept, superseded } = splitSupersededSystemNotices([
+      { text: budget(3), index: 1, isPerTurn: false },
+      { text: "anything else at all", index: 2, isPerTurn: false },
+      { text: envUpdate("/b", "/a"), index: 3, isPerTurn: false },
+      { text: budget(2), index: 5, isPerTurn: true },
+      { text: envUpdate("/c", "/b"), index: 6, isPerTurn: true },
+    ]);
+    assert.deepEqual(superseded.map((n) => n.index), [1, 3]);
+    assert.deepEqual(kept.map((n) => n.index), [2, 5, 6]);
+
+    // Identical text repeated in earlier turns: only the last copy is kept.
+    const repeated = splitSupersededSystemNotices([
+      { text: "same reminder", index: 1, isPerTurn: false },
+      { text: "same reminder", index: 4, isPerTurn: false },
+      { text: "same reminder", index: 9, isPerTurn: false },
+    ]);
+    assert.deepEqual(repeated.superseded.map((n) => n.index), [1, 4]);
+    assert.deepEqual(repeated.kept.map((n) => n.index), [9]);
+
+    // Nothing is dropped when every notice is distinct and none belongs to a volatile family.
+    const allDistinct = splitSupersededSystemNotices([
+      { text: "notice A", index: 1, isPerTurn: false },
+      { text: "notice B", index: 2, isPerTurn: false },
+    ]);
+    assert.equal(allDistinct.superseded.length, 0);
+
+    // Background-event notices from earlier turns are history: the model already reacted to them, so a
+    // cold replay drops them, while the one arriving on the current turn is kept.
+    const events = splitSupersededSystemNotices([
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent A finished", index: 1, isPerTurn: false, round: 0 },
+      { text: "<task-notification>\n<task-id>b</task-id>\n</task-notification>", index: 2, isPerTurn: false, round: 1 },
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent C finished", index: 7, isPerTurn: true, round: 5 },
+    ]);
+    assert.deepEqual(events.superseded.map((n) => n.index), [1, 2]);
+    assert.deepEqual(events.kept.map((n) => n.index), [7]);
+
+    // Without a round (raw-text callers) nothing is dropped for its age, and a standing instruction
+    // from an earlier round is kept even next to a newer round of event notices.
+    const noRound = splitSupersededSystemNotices([
+      { text: "<task-notification>\n<task-id>x</task-id>\n</task-notification>", index: 1, isPerTurn: false },
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent D finished", index: 2, isPerTurn: false },
+    ]);
+    assert.equal(noRound.superseded.length, 0);
+    const standing = splitSupersededSystemNotices([
+      { text: "The user switched to a new plan: only answer questions.", index: 1, isPerTurn: false, round: 0 },
+      { text: "<task-notification>\n<task-id>y</task-id>\n</task-notification>", index: 5, isPerTurn: true, round: 4 },
+    ]);
+    assert.deepEqual(standing.kept.map((n) => n.index), [1, 5]);
+  });
+
   it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {
     assert.ok(!/do not call any tools/i.test(TASK_LANE_ANCHOR_PROMPT), "anchor prompt_override must never prohibit tools");
     assert.ok(TASK_LANE_ANCHOR_PROMPT.includes("<tool_call>"), "anchor prompt_override must authorize <tool_call> output");
@@ -770,5 +1195,164 @@ describe("task lane thread derivation", () => {
       jsonStringUtf8Bytes(lastChunk) <= MAX_WS_PAYLOAD_UTF8_BYTES,
       `final chunk must fit within 62KB WS frame budget (got ${jsonStringUtf8Bytes(lastChunk)})`,
     );
+  });
+
+  it("accepts the priorPrefixHash of a reply whose prose was split around the tool calls by the stream", async () => {
+    // Upstream emits `prose <tool_call>…</tool_call> tail`. The gateway streams that as text, tool_use,
+    // text — two separate text blocks. The client sends those blocks back verbatim, and the Anthropic
+    // parser joins a message's text blocks with "\n", so turn N+1's `priorPrefixHash` is hashed over
+    // `prose + "\n" + tail` while the generated text was `prose + tail`.
+    const { runTurnStream } = await import("../src/core/turn-stream-runner.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { StreamingUiTagSanitizer } = await import("../src/core/ui-tag-sanitizer.js");
+    const { encodeCloudInputFrame, decodeCloudOutputFrame, encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { EventEmitter } = await import("node:events");
+
+    const tools = [{ name: "Bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }];
+    const userTurn = { role: "user", content: "run pwd" };
+    const turnN = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages: [userTurn], tools }, {}, undefined);
+
+    const encodeMockServerOut = (ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      return encodeEventStream(
+        { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+        Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+      );
+    };
+    const makeMockWs = (emitPayloads: Array<Record<string, unknown>>) => {
+      const ws = new EventEmitter() as unknown as import("ws").WebSocket & {
+        readyState: number;
+        send: (data: Buffer) => void;
+        close: () => void;
+        terminate: () => void;
+        ping: () => void;
+      };
+      ws.readyState = 1;
+      ws.ping = () => { };
+      ws.close = () => { ws.readyState = 3; };
+      ws.terminate = () => { ws.readyState = 3; };
+      let sent = 0;
+      ws.send = () => {
+        sent += 1;
+        if (sent === 1) {
+          setImmediate(() => ws.emit("message", encodeMockServerOut({ type: "session_established", payload: {} })));
+        } else if (sent === 2) {
+          setImmediate(() => {
+            for (const p of emitPayloads) ws.emit("message", encodeMockServerOut(p));
+          });
+        }
+      };
+      return ws;
+    };
+
+    const ws = makeMockWs([
+      { type: "text_delta", payload: { delta: "I will check.\n\n<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>\n\nNow wait for the result." } },
+      { type: "turn_usage", payload: { input_tokens: 10, output_tokens: 12 } },
+      { type: "message_complete", thread_id: "thr-split", payload: {} },
+    ]);
+    const collected: string[] = [];
+    const order: string[] = [];
+    let toolCallId = "";
+    let nextHashes: string[] = [];
+    for await (const ev of runTurnStream({
+      ws,
+      isReusedOpenWs: false,
+      encodeFrame: encodeCloudInputFrame,
+      decodeFrame: decodeCloudOutputFrame,
+      isWeb: false,
+      surfaceType: "DESKTOP",
+      appVersion: "1.0.0",
+      surfaceName: "desktop",
+      outpostId: "op-1",
+      turn: turnN,
+      apiKey: "oauth:test",
+      slotId: "slot-split",
+      execMode: "cloud",
+      selection: { model: "quick-opus55", agentMode: "smart", thinkingEffort: "off" },
+      chunks: ["run pwd"],
+      effectiveCustomPrompt: null,
+      attachments: [],
+      toolFilter: new StreamingToolCallFilter(new Set(["Bash"]), undefined, { allDeclaredToolNames: new Set(["Bash"]) }),
+      uiTagSanitizer: new StreamingUiTagSanitizer(),
+      threadId: "thr-split",
+      effectiveRootThreadId: "thr-split",
+      isIncognito: false,
+      isWarmIncremental: false,
+      isInternalHelperCall: false,
+      webSearchEnabled: false,
+      showRoutedModelInThinking: "true",
+      runIdleTimeoutMs: 10_000,
+      runMaxTimeoutMs: 10_000,
+      usageTracker: new UsageTracker(),
+      warmPool: new WarmSessionPool({ maxWarmSessions: 2, warmSessionTtlMs: 60_000 }),
+      allowTaskStreamScope: true,
+      onTurnCompleted: (hashes) => { nextHashes = hashes; },
+    })) {
+      if (ev.type === "text") { collected.push(ev.text); order.push("text"); }
+      else if (ev.type === "tool_call_start") { order.push("tool"); toolCallId = ev.id; }
+    }
+    assert.deepEqual(order, ["text", "tool", "text"], `prose must stream as text, tool_use, text (got ${order.join(",")})`);
+    assert.equal(collected.join(""), "I will check.\n\n\n\nNow wait for the result.");
+
+    // What the client sends back: the two text blocks as they arrived, followed by tool_use.
+    const turnN1 = parseAnthropicMessagesRequest({
+      model: "quick-opus55",
+      max_tokens: 100,
+      messages: [
+        userTurn,
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: collected[0]! },
+            { type: "text", text: collected[1]! },
+            { type: "tool_use", id: toolCallId, name: "Bash", input: { command: "pwd" } },
+          ],
+        },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: toolCallId, content: "/repo" }] },
+      ],
+      tools,
+    }, {}, undefined);
+    assert.ok(nextHashes.length >= 3, `expected plain, empty-text and joined candidates, got ${nextHashes.length}`);
+    assert.ok(
+      nextHashes.includes(turnN1.priorPrefixHash!),
+      "turn N+1 must be able to reuse the thread: its priorPrefixHash must be among the recorded candidates",
+    );
+  });
+
+  it("keeps the prefix hash chain stable when the client sends the same tools in a different order", async () => {
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { buildToolNamesSignature } = await import("../src/utils/hash.js");
+
+    const schema = { type: "object", properties: { arg: { type: "string" } } };
+    const toolsA = [
+      { name: "Bash", description: "run", input_schema: schema },
+      { name: "Read", description: "read", input_schema: schema },
+      { name: "Edit", description: "edit", input_schema: schema },
+    ];
+    const toolsB = [...toolsA].reverse();
+    const messages = [
+      { role: "user", content: "look at the repo" },
+      { role: "assistant", content: "Sure, looking now." },
+      { role: "user", content: "and summarize it" },
+    ];
+
+    const a = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages, tools: toolsA }, {}, undefined);
+    const b = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages, tools: toolsB }, {}, undefined);
+
+    assert.ok(a.priorPrefixHash, "a two-turn conversation must carry a priorPrefixHash");
+    assert.equal(b.priorPrefixHash, a.priorPrefixHash, "tool order must not change the hash the parked thread is looked up by");
+    assert.equal(b.currentInputPrefixHash, a.currentInputPrefixHash, "tool order must not change the hash registered for the next turn");
+
+    const withoutEdit = parseAnthropicMessagesRequest(
+      { model: "quick-opus55", max_tokens: 100, messages, tools: toolsA.filter((t) => t.name !== "Edit") },
+      {},
+      undefined,
+    );
+    assert.notEqual(withoutEdit.priorPrefixHash, a.priorPrefixHash, "a genuinely different tool set must still isolate the thread");
+
+    assert.equal(buildToolNamesSignature(toolsA), buildToolNamesSignature(toolsB));
+    assert.equal(buildToolNamesSignature(toolsA), "Bash,Edit,Read");
   });
 });
