@@ -976,7 +976,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(!p2EdgeOut.text.includes("</user_rules>"), "closing tag fragment must NOT leak after Turkish İ");
   });
 
-  it("OAuth account-level overwrite: clientId -> accountId -> real email + post-sync bare-key dedupe without false merges", async () => {
+  it("OAuth renewal and post-sync dedupe match members, not just workspaces", async () => {
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
     const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
     const { createGatewayServer } = await import("../src/server.js");
@@ -1013,16 +1013,23 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     );
     try {
 
-    // Level 2 (accountId): re-authorized OAuth with brand-new clientId overwrites in place & preserves metadata
+    // Same workspace and member: a new clientId replaces the old slot and preserves metadata.
     const oldAccKey = mkOAuth({ clientId: "cid-acc-old", refreshToken: "rt-1", accountId: "123456789012" });
     const s1 = pool.addKey(oldAccKey, true, "acct-one@example.com", "socks5://127.0.0.1:1080", "51995f34-1111-4444-8888-aaaaaaaa4dce", "prod");
     pool.reportAuthFailure(oldAccKey, "OIDC refresh_token failed (400): invalid_grant", { permanent: true });
     assert.equal(pool.statusSnapshot().find((s) => s.slotId === s1.slotId)!.enabled, false);
 
-    const newAccKey = mkOAuth({ clientId: "cid-acc-new", refreshToken: "rt-2", accountId: "123456789012" });
+    const secondMember = pool.addOrUpdateKey(mkOAuth({
+      clientId: "cid-second-member", refreshToken: "rt-member", accountId: "123456789012", email: "member-two@example.com",
+    }), true);
+    assert.equal(secondMember.replaced, false, "different members in the same workspace need separate slots");
+    assert.equal(pool.dedupeImportedOAuthSlots([secondMember.slot.slotId]).mergedCount, 0);
+    assert.equal(pool.statusSnapshot().find((s) => s.slotId === s1.slotId)!.enabled, false);
+
+    const newAccKey = mkOAuth({ clientId: "cid-acc-new", refreshToken: "rt-2", accountId: "123456789012", email: "Acct-One@example.com" });
     const rAcc = pool.addOrUpdateKey(newAccKey, true);
-    assert.equal(rAcc.replaced, true, "same accountId with new clientId must overwrite in place");
-    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 1);
+    assert.equal(rAcc.replaced, true, "same member with new clientId must overwrite in place");
+    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 2);
     assert.equal(rAcc.slot.enabled, true, "re-imported OAuth must revive revoked slot");
     assert.equal(rAcc.slot.group, "prod", "existing group must be preserved");
     assert.equal(rAcc.slot.chatAgentId, "51995f34-1111-4444-8888-aaaaaaaa4dce", "existing chatAgentId must be preserved");
@@ -1035,7 +1042,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const newEmailKey = mkOAuth({ clientId: "cid-em-new", refreshToken: "rt-em-2" });
     const rEmail = pool.addOrUpdateKey(newEmailKey, true, "alice.dev@icloud.com");
     assert.equal(rEmail.replaced, true, "case-insensitive email match must overwrite existing OAuth slot");
-    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 2);
+    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 3);
     assert.equal(rEmail.slot.enabled, true);
     assert.equal(rEmail.slot.group, "team-a");
     assert.equal(rEmail.slot.chatAgentId, "cc0dbd44-1111-4444-8888-aaaaaaaa03bb");
@@ -1050,13 +1057,14 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.equal(rMask.replaced, false, "masked email containing '*' must NOT trigger overwrite");
 
     // Level 4 (post-sync bare-key dedupe): bare import discovers email after sync -> merges old idle slot & inherits metadata
-    const oldBareKey = mkOAuth({ clientId: "cid-bare-old", refreshToken: "rt-b1" });
+    const oldBareKey = mkOAuth({ clientId: "cid-bare-old", refreshToken: "rt-b1", accountId: "123456789012" });
     const sOldBare = pool.addKey(oldBareKey, false, undefined, "socks5://127.0.0.1:1099", "9cb09375-1111-4444-8888-aaaaaaaa0f2b", "backup");
     pool.updateSlotQuotaCache(oldBareKey, { apiKeyName: "oauth", userEmail: "bob@example.com", createdAt: new Date().toISOString() });
 
-    const newBareKey = mkOAuth({ clientId: "cid-bare-new", refreshToken: "rt-b2" });
+    const newBareKey = mkOAuth({ clientId: "cid-bare-new", refreshToken: "rt-b2", accountId: "123456789012" });
     const rBareNew = pool.addOrUpdateKey(newBareKey, true);
     assert.equal(rBareNew.replaced, false, "bare OAuth without email/label starts as new slot before sync");
+    assert.equal(pool.dedupeImportedOAuthSlots([rBareNew.slot.slotId]).mergedCount, 0, "workspace alone is not a member identity");
     // Simulate broken new slot first: must NOT merge/delete old slot while lastSyncError is set
     pool.updateSlotQuotaCache(newBareKey, { apiKeyName: "oauth", userEmail: "bob@example.com", createdAt: new Date().toISOString() }, undefined, undefined, { syncError: "OIDC 400 invalid_grant" });
     const blockedDedup = pool.dedupeImportedOAuthSlots([rBareNew.slot.slotId]);
@@ -1070,6 +1078,16 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.equal(survivingBob.chatAgentId, "9cb09375-1111-4444-8888-aaaaaaaa0f2b", "post-sync dedupe must inherit old slot chatAgentId");
     assert.ok(survivingBob.maskedProxy?.includes("127.0.0.1:1099"), "post-sync dedupe must inherit old slot proxy");
     assert.equal(pool.resolveSlotId(sOldBare.slotId), rBareNew.slot.slotId, "merged old slotId must alias to new slotId");
+
+    const otherWorkspace = pool.addOrUpdateKey(mkOAuth({
+      clientId: "cid-other-workspace", refreshToken: "rt-other", accountId: "987654321098", email: "bob@example.com",
+    }), true);
+    assert.equal(otherWorkspace.replaced, false, "the same email in distinct workspaces is not the same slot");
+    const ambiguous = pool.addOrUpdateKey(mkOAuth({
+      clientId: "cid-ambiguous", refreshToken: "rt-ambiguous", email: "bob@example.com",
+    }), true);
+    assert.equal(ambiguous.replaced, false, "do not guess the workspace for an ambiguous email");
+    assert.equal(pool.dedupeImportedOAuthSlots([ambiguous.slot.slotId, otherWorkspace.slot.slotId]).mergedCount, 0);
 
     // HTTP POST /v1/admin/keys/import-json returns accurate { imported, added, updated } and ignores empty "" fields
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "v0130-oauth-import-"));
